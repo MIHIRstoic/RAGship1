@@ -4,11 +4,13 @@ import { NextResponse } from 'next/server';
 import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
 import mammoth from 'mammoth';
 
+// Environment variables
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
 const anonKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY!;
 const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+// Use serviceKey if available to bypass RLS policies safely on the server
 const supabaseStorage = createClient(url, serviceKey || anonKey);
-const supabase = createClient(url, anonKey);
 const openai = new OpenAI();
 
 function safeDecodeURIComponent(str: string): string {
@@ -65,14 +67,14 @@ export async function POST(req: Request) {
   try {
     const file = (await req.formData()).get('file') as File;
     if (!file) {
-      return NextResponse.json({ error: 'No file provided' }, { status: 400 });
+      return NextResponse.json({ success: false, error: 'No file provided' }, { status: 400 });
     }
 
     const documentId = crypto.randomUUID();
     const uploadDate = new Date().toISOString();
     const filePath = `${documentId}.${file.name.split('.').pop() || 'bin'}`;
 
-    // Upload file to Supabase Storage
+    // 1. Upload file to Supabase Storage
     const fileBuffer = Buffer.from(await file.arrayBuffer());
     const { error: storageError } = await supabaseStorage.storage
       .from('documents')
@@ -86,7 +88,7 @@ export async function POST(req: Request) {
       if (msg.includes('row-level security') || msg.includes('RLS')) {
         return NextResponse.json({ 
           success: false, 
-          error: `Storage RLS error: ${msg}. Ensure SUPABASE_SERVICE_ROLE_KEY is set.` 
+          error: `Storage RLS error: ${msg}. Ensure SUPABASE_SERVICE_ROLE_KEY is set correctly.` 
         }, { status: 500 });
       }
       return NextResponse.json({ 
@@ -95,41 +97,41 @@ export async function POST(req: Request) {
       }, { status: 500 });
     }
 
-    // Get public URL for the file
+    // 2. Get public URL for the uploaded file
     const { data: urlData } = supabaseStorage.storage
       .from('documents')
       .getPublicUrl(filePath);
 
-    // Extract text from file
+    // 3. Extract text from the file
     const text = await extractTextFromFile(file);
     if (!text || text.trim().length === 0) {
       return NextResponse.json({ 
-        error: 'Could not extract text from file' 
+        success: false,
+        error: 'Could not extract text or file is empty' 
       }, { status: 400 });
     }
 
-    // Split text into chunks
-    // Chunk size of 800 characters with 100-character overlap ensures
-    // we don't lose context at chunk boundaries
+    // 4. Split text into manageable chunks
     const textSplitter = new RecursiveCharacterTextSplitter({
       chunkSize: 800,
       chunkOverlap: 100,
     });
     const chunks = await textSplitter.splitText(text);
 
-    // Process each chunk: generate embedding and store in database
+    // Array container to hold structured database rows for bulk operation
+    const rowsToInsert = [];
+
+    // 5. Generate embeddings for each chunk sequentially
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
 
-      // Generate embedding using OpenAI
-      // This converts the text chunk into a 1536-dimensional vector
       const emb = await openai.embeddings.create({
         model: 'text-embedding-3-small',
         input: chunk,
       });
 
-      // Store chunk with embedding in database
-      const { error } = await supabase.from('documents').insert({
+      // Construct row and pass raw float array to embedding property (No JSON.stringify)
+      rowsToInsert.push({
         content: chunk,
         metadata: { 
           source: file.name,
@@ -143,17 +145,23 @@ export async function POST(req: Request) {
           file_path: filePath,
           file_url: urlData.publicUrl,
         },
-        embedding: JSON.stringify(emb.data[0].embedding),
+        embedding: emb.data[0].embedding, 
       });
-
-      if (error) {
-        return NextResponse.json({ 
-          success: false, 
-          error: error.message 
-        }, { status: 500 });
-      }
     }
 
+    // 6. Perform a single bulk insertion into the database
+    const { error: dbError } = await supabaseStorage
+      .from('documents')
+      .insert(rowsToInsert);
+
+    if (dbError) {
+      return NextResponse.json({ 
+        success: false, 
+        error: `Database insertion failed: ${dbError.message}` 
+      }, { status: 500 });
+    }
+
+    // 7. Successful cleanup response
     return NextResponse.json({ 
       success: true, 
       documentId, 
@@ -162,10 +170,12 @@ export async function POST(req: Request) {
       textLength: text.length, 
       fileUrl: urlData.publicUrl 
     });
+
   } catch (error: any) {
+    console.error("Critical Server Route Failure:", error);
     return NextResponse.json({ 
       success: false, 
-      error: error.message || 'Failed to process file' 
+      error: error.message || 'Failed to process file entirely' 
     }, { status: 500 });
   }
 }
