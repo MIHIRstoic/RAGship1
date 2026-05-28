@@ -1,106 +1,63 @@
 import { createClient } from '@supabase/supabase-js';
 import OpenAI from 'openai';
 import { NextResponse } from 'next/server';
-import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
-import mammoth from 'mammoth';
 
-const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-const anonKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY!;
-const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const supabaseStorage = createClient(url, serviceKey || anonKey);
-const supabase = createClient(url, anonKey);
-const openai = new OpenAI();
+const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL!, 
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY!
+);
 
-function safeDecodeURIComponent(str: string): string {
-  try { return decodeURIComponent(str); }
-  catch { try { return decodeURIComponent(str.replace(/%/g, '%25')); } catch { return str; } }
-}
+// 1. Initialize the Groq SDK client using the OpenAI compatibility layer
+const groq = new OpenAI({
+  apiKey: process.env.GROQ_API_KEY, 
+  baseURL: "https://api.groq.com/openai/v1"
+});
 
-async function extractTextFromFile(file: File): Promise<string> {
-  const buffer = Buffer.from(await file.arrayBuffer());
-  const fileName = file.name.toLowerCase();
-
-  if (fileName.endsWith('.pdf')) {
-    const PDFParser = (await import('pdf2json')).default;
-    return new Promise((resolve, reject) => {
-      const pdfParser = new (PDFParser as any)(null, true);
-      pdfParser.on('pdfParser_dataError', (err: any) => reject(new Error(`PDF parsing error: ${err.parserError}`)));
-      pdfParser.on('pdfParser_dataReady', (pdfData: any) => {
-        try {
-          let fullText = '';
-          pdfData.Pages?.forEach((page: any) => page.Texts?.forEach((text: any) => text.R?.forEach((r: any) => r.T && (fullText += safeDecodeURIComponent(r.T) + ' '))));
-          resolve(fullText.trim());
-        } catch (error: any) {
-          reject(new Error(`Error extracting text: ${error.message}`));
-        }
-      });
-      pdfParser.parseBuffer(buffer);
-    });
-  } else if (fileName.endsWith('.docx')) {
-    const result = await mammoth.extractRawText({ buffer });
-    return result.value;
-  } else if (fileName.endsWith('.txt')) {
-    return buffer.toString('utf-8');
-  } else {
-    throw new Error('Unsupported file type. Please upload PDF, DOCX, or TXT files.');
-  }
-}
+// NOTE: If you don't have a $5 OpenAI balance, you can switch this client 
+// to a free huggingface transformer or use Supabase's local embedding generation.
+const openaiEmbeddings = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY // Requires active billing balance if using OpenAI
+});
 
 export async function POST(req: Request) {
   try {
-    const file = (await req.formData()).get('file') as File;
-    if (!file) return NextResponse.json({ error: 'No file provided' }, { status: 400 });
-    const documentId = crypto.randomUUID();
-    const uploadDate = new Date().toISOString();
-    const filePath = `${documentId}.${file.name.split('.').pop() || 'bin'}`;
-
-    const fileBuffer = Buffer.from(await file.arrayBuffer());
-    const { error: storageError } = await supabaseStorage.storage.from('documents').upload(filePath, fileBuffer, {
-      contentType: file.type || 'application/octet-stream',
-      upsert: false,
+    const { query } = await req.json();
+    
+    // Generate text embeddings
+    const emb = await openaiEmbeddings.embeddings.create({ 
+      model: 'text-embedding-3-small', 
+      input: query 
     });
-    if (storageError) {
-      const msg = storageError.message || 'Unknown storage error';
-      if (msg.includes('row-level security') || msg.includes('RLS')) {
-        return NextResponse.json({ success: false, error: `Storage RLS error: ${msg}. Ensure SUPABASE_SERVICE_ROLE_KEY is set.` }, { status: 500 });
-      }
-      return NextResponse.json({ success: false, error: `Failed to store file: ${msg}` }, { status: 500 });
-    }
-    const { data: urlData } = supabaseStorage.storage.from('documents').getPublicUrl(filePath);
-    const text = await extractTextFromFile(file);
-    if (!text || text.trim().length === 0) return NextResponse.json({ error: 'Could not extract text from file' }, { status: 400 });
-    const chunks = await (new RecursiveCharacterTextSplitter({ chunkSize: 800, chunkOverlap: 100 })).splitText(text);
-
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i];
-      
-      const emb = await openai.embeddings.create({
-        model: 'text-embedding-3-small',
-        input: chunk,
-      });
-
-      const { error } = await supabase.from('documents').insert({
-        content: chunk,
-        metadata: { 
-          source: file.name,
-          document_id: documentId,
-          file_name: file.name,
-          file_type: file.type || file.name.split('.').pop(),
-          file_size: file.size,
-          upload_date: uploadDate,
-          chunk_index: i,
-          total_chunks: chunks.length,
-          file_path: filePath,
-          file_url: urlData.publicUrl,
+    
+    // Query Supabase vector database
+    const { data: results, error } = await supabase.rpc('match_documents', {
+      query_embedding: JSON.stringify(emb.data[0].embedding),
+      match_threshold: 0.0,
+      match_count: 5,
+    });
+    
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    
+    const context = results?.map((r: any) => r.content).join('\n---\n') || '';
+    
+    // 2. Call Groq instead of OpenAI for the RAG response answer generation
+    const completion = await groq.chat.completions.create({
+      model: 'llama-3.3-70b', // Uses Groq's high performance open-weights model
+      messages: [
+        { 
+          role: 'system', 
+          content: 'You are a helpful assistant. Use the provided context to answer. If the answer is not in the context, say you do not know.' 
         },
-        embedding: JSON.stringify(emb.data[0].embedding),
-      });
-
-      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
-    }
-
-    return NextResponse.json({ success: true, documentId, fileName: file.name, chunks: chunks.length, textLength: text.length, fileUrl: urlData.publicUrl });
+        { role: 'user', content: `Context: ${context}\n\nQuestion: ${query}` }
+      ],
+    });
+    
+    return NextResponse.json({ 
+      answer: completion.choices[0].message.content, 
+      sources: results 
+    });
+    
   } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message || 'Failed to process file' }, { status: 500 });
+    return NextResponse.json({ error: error.message }, { status: 500 });
   }
 }
