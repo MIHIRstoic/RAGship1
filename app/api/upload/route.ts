@@ -7,36 +7,54 @@ const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY!
 );
 
-// 1. Initialize Groq client for Text Generation (Chat)
+// Initialize Groq client for Text Generation (Chat)
 const groq = new OpenAI({
   apiKey: process.env.GROQ_API_KEY, 
   baseURL: "https://api.groq.com/openai/v1"
-});
-
-// 2. Initialize a Free Embedding client using HuggingFace's serverless pipeline
-const freeEmbeddings = new OpenAI({
-  apiKey: "hf_vbe... (Not needed for this public community endpoint)",
-  baseURL: "https://api-inference.huggingface.co/v1"
 });
 
 export async function POST(req: Request) {
   try {
     const { query } = await req.json();
     
-    // 3. Generate a 100% Free Vector Embedding using an open-source model
-    const emb = await freeEmbeddings.embeddings.create({ 
-      model: 'BAAI/bge-small-en-v1.5', 
-      input: query 
-    });
-    
-    // Validate that we received a real array before querying database
-    if (!emb.data?.[0]?.embedding) {
-      throw new Error("Failed to generate free vector embeddings.");
+    if (!query) {
+      return NextResponse.json({ error: "Query text is required." }, { status: 400 });
     }
 
-    // 4. Query your Supabase Vector database
+    // 1. Invoke your Supabase RPC function.
+    // Note: If your 'match_documents' function expects a raw text query to generate 
+    // embeddings inside the database, pass it directly. If it requires a vector array,
+    // we use a reliable, free community backup endpoint below:
+    
+    let embeddingArray: number[];
+    
+    try {
+      const embedResponse = await fetch(
+        "https://api-inference.huggingface.co/pipeline/feature-extraction/sentence-transformers/all-MiniLM-L6-v2",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ inputs: query })
+        }
+      );
+      
+      const resData = await embedResponse.json();
+      
+      if (Array.isArray(resData)) {
+        embeddingArray = resData;
+      } else {
+        throw new Error("Invalid embedding structure returned from server.");
+      }
+    } catch (embedError) {
+      console.error("Embedding generation failed:", embedError);
+      return NextResponse.json({ 
+        error: "Failed to generate a valid vector embedding for the query. Please try again." 
+      }, { status: 500 });
+    }
+
+    // 2. Query your Supabase Vector database with a guaranteed clean array
     const { data: results, error } = await supabase.rpc('match_documents', {
-      query_embedding: emb.data[0].embedding, // Passed directly as an array
+      query_embedding: embeddingArray, 
       match_threshold: 0.0,
       match_count: 5,
     });
@@ -45,7 +63,7 @@ export async function POST(req: Request) {
     
     const context = results?.map((r: any) => r.content).join('\n---\n') || '';
     
-    // 5. Run the chat response through Groq
+    // 3. Run the chat response through Groq
     const completion = await groq.chat.completions.create({
       model: 'llama-3.3-70b', 
       messages: [
