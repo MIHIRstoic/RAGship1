@@ -7,31 +7,36 @@ const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY!
 );
 
-// 1. Initialize the Groq SDK client using the OpenAI compatibility layer
+// 1. Initialize Groq client for Text Generation (Chat)
 const groq = new OpenAI({
   apiKey: process.env.GROQ_API_KEY, 
   baseURL: "https://api.groq.com/openai/v1"
 });
 
-// NOTE: If you don't have a $5 OpenAI balance, you can switch this client 
-// to a free huggingface transformer or use Supabase's local embedding generation.
-const openaiEmbeddings = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY // Requires active billing balance if using OpenAI
+// 2. Initialize a Free Embedding client using HuggingFace's serverless pipeline
+const freeEmbeddings = new OpenAI({
+  apiKey: "hf_vbe... (Not needed for this public community endpoint)",
+  baseURL: "https://api-inference.huggingface.co/v1"
 });
 
 export async function POST(req: Request) {
   try {
     const { query } = await req.json();
     
-    // Generate text embeddings
-    const emb = await openaiEmbeddings.embeddings.create({ 
-      model: 'text-embedding-3-small', 
+    // 3. Generate a 100% Free Vector Embedding using an open-source model
+    const emb = await freeEmbeddings.embeddings.create({ 
+      model: 'BAAI/bge-small-en-v1.5', 
       input: query 
     });
     
-    // Query Supabase vector database
+    // Validate that we received a real array before querying database
+    if (!emb.data?.[0]?.embedding) {
+      throw new Error("Failed to generate free vector embeddings.");
+    }
+
+    // 4. Query your Supabase Vector database
     const { data: results, error } = await supabase.rpc('match_documents', {
-      query_embedding: JSON.stringify(emb.data[0].embedding),
+      query_embedding: emb.data[0].embedding, // Passed directly as an array
       match_threshold: 0.0,
       match_count: 5,
     });
@@ -40,9 +45,9 @@ export async function POST(req: Request) {
     
     const context = results?.map((r: any) => r.content).join('\n---\n') || '';
     
-    // 2. Call Groq instead of OpenAI for the RAG response answer generation
+    // 5. Run the chat response through Groq
     const completion = await groq.chat.completions.create({
-      model: 'llama-3.3-70b', // Uses Groq's high performance open-weights model
+      model: 'llama-3.3-70b', 
       messages: [
         { 
           role: 'system', 
@@ -58,6 +63,7 @@ export async function POST(req: Request) {
     });
     
   } catch (error: any) {
+    console.error("API Route Error:", error);
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 }
